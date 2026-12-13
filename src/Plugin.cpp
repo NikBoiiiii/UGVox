@@ -34,7 +34,8 @@ constexpr int ARTISTS = 14;
 class Vox : public AudioProcessor {
 public:
   AudioProcessorValueTreeState state;
-  std::atomic<float> meter {0};
+  std::atomic<float> meter {0}, inMeter {0};
+  std::atomic<int> note {-1};
   Vox() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo())),
           state(*this, nullptr, "UGVOX", layout()) { load(0); }
   static AudioProcessorValueTreeState::ParameterLayout layout() {
@@ -44,21 +45,28 @@ public:
     l.add(std::make_unique<AudioParameterChoice>(ParameterID{"scale",1}, "Scale", StringArray{"Chromatic","Major","Minor"}, 0));
     l.add(std::make_unique<AudioParameterBool>(ParameterID{"auto",1}, "Auto level", true));
     l.add(std::make_unique<AudioParameterBool>(ParameterID{"bypass",1}, "Bypass", false));
+    l.add(std::make_unique<AudioParameterFloat>(ParameterID{"amount",1}, "Amount", NormalisableRange<float>(0, 1.5f), 1.f));
+    l.add(std::make_unique<AudioParameterChoice>(ParameterID{"sync",1}, "Echo sync", StringArray{"Free","1/4","1/8 dotted","1/8","1/16"}, 0));
+    l.add(std::make_unique<AudioParameterBool>(ParameterID{"throw",1}, "Throw", false));
+    for (auto id : {"onTune","onTone","onFx","onChar"}) l.add(std::make_unique<AudioParameterBool>(ParameterID{id,1}, id, true));
     return l;
   }
   void load(int i) {
     state.state.setProperty("preset", presets[i].name, nullptr);
+    for (auto id : {"onTune","onTone","onFx","onChar"}) state.getParameter(id)->setValueNotifyingHost(1);
     for (int k = 0; k < N; ++k) { auto* p = state.getParameter(defs[k].id); p->setValueNotifyingHost(p->convertTo0to1(presets[i].v[k])); }
   }
   float get(const char* id) const { return state.getRawParameterValue(id)->load(); }
 
   void prepareToPlay(double s, int) override {
-    sr = (float) s; win = winT = sr * .03f; dbuf.assign(8192, 0); dw = 0; lfo = 0; held = 0; hold = 0;
-    ring.assign(8192, 0); hist.assign(2048, 0); echo.assign(size_t(sr), 0);
+    sr = (float) s; maxP = int(sr/80); lat = int(maxP*2.5f) + 8;
+    ola.assign(8192, 0); thrown.assign(size_t(sr*4), 0); te = 0; tg = 0;
+    now = 16384; nextSyn = double(now - lat); mark = now - lat; period = sr*.005f; dbuf.assign(8192, 0); dw = 0; lfo = 0; held = 0; hold = 0;
+    ring.assign(8192, 0); hist.assign(2048, 0); echo.assign(size_t(sr*4), 0);
     for (auto& f : eq) { *f.coefficients = dsp::IIR::ArrayCoefficients<float>::makeAllPass(sr, 1000); f.reset(); }
     reverb.setSampleRate(s); reverb.reset();
-    w = h = e = count = 0; phase = 0; ratio = target = 1; level = .02f; env = gateGain = sEnv = lp = 0;
-    setLatencySamples(int(win / 2));
+    h = e = count = 0; ratio = target = 1; level = .02f; env = gateGain = sEnv = lp = 0;
+    setLatencySamples(lat);
   }
   void releaseResources() override {}
 
@@ -83,30 +91,53 @@ public:
       if ((masks[sc] >> ((n - key + 120) % 12)) & 1) if (std::abs(n-note) < dist) { dist = std::abs(n-note); best = (float) n; }
     return std::pow(2.f, (best-note)/12.f);
   }
-  float tap(float d) {
-    float pos = (float) w - d - 2; while (pos < 0) pos += 8192;
-    int i = (int) pos; float f = pos - i;
-    return ring[size_t(i&8191)]*(1-f) + ring[size_t((i+1)&8191)]*f;
+  // one output sample: copy whole pitch cycles and re-space them at the corrected pitch
+  float shift() {
+    const int64 o = now - lat;
+    auto in = [this](int64 i) { return ring[size_t(i & 8191)]; };
+    while (nextSyn <= double(o) + period) {
+      const int P = jmax(16, roundToInt(period));
+      if (std::abs(double(mark) - nextSyn) > 4*P) mark = int64(nextSyn);
+      while (double(mark) + P*.5 < nextSyn) {
+        int best = 0; float top = -1e9f;
+        for (int d = -P/8; d <= P/8; ++d) { float c = 0; for (int k = -P/2; k < P/2; k += 3) c += in(mark+k)*in(mark+P+d+k); if (c > top) { top = c; best = d; } }
+        mark += P + best;
+      }
+      const int64 centre = int64(nextSyn);
+      for (int k = -P; k < P; ++k) if (centre + k >= o)
+        ola[size_t((centre+k) & 8191)] += in(mark+k) * (.5f + .5f*std::cos(MathConstants<float>::pi*k/P)) / ratio;
+      nextSyn += P / ratio;
+    }
+    const float y = ola[size_t(o & 8191)]; ola[size_t(o & 8191)] = 0; ++now;
+    return y;
   }
 
   void processBlock(AudioBuffer<float>& buf, MidiBuffer&) override {
     ScopedNoDenormals nd;
     if (get("bypass") > .5f) return;
+    inMeter.store(buf.getMagnitude(0, buf.getNumSamples()));
+    const bool onTune = get("onTune") > .5f, onTone = get("onTone") > .5f, onFx = get("onFx") > .5f, onChar = get("onChar") > .5f;
     const int n = buf.getNumSamples();
     auto* L = buf.getWritePointer(0); auto* R = buf.getWritePointer(1);
     using C = dsp::IIR::ArrayCoefficients<float>;
     *eq[0].coefficients = C::makeHighPass(sr, get("lowcut"));
     *eq[1].coefficients = C::makePeakFilter(sr, 350, .9f, Decibels::decibelsToGain(-get("mud")));
     *eq[2].coefficients = C::makePeakFilter(sr, 3500, .8f, Decibels::decibelsToGain(get("presence")));
-    *eq[3].coefficients = C::makeHighShelf(sr, 9000, .7f, Decibels::decibelsToGain(get("air")));
+    *eq[3].coefficients = C::makeHighShelf(sr, 9000, .7f, Decibels::decibelsToGain(get("air")*get("amount")));
     *eq[4].coefficients = C::makeLowPass(sr, jmin(get("highcut"), sr*.45f));
-    const float tune = get("tune"), punch = get("punch"), grit = get("grit"), dess = get("deess");
+    const float amt = get("amount");
+    const float tune = onTune ? get("tune") : 0.f, punch = jmin(1.f, get("punch")*amt), grit = onChar ? jmin(1.f, get("grit")*amt) : 0.f, dess = get("deess");
     const float glide = 1 - std::exp(-1.f / (sr * (get("speed")*.001f + .001f)));
     const float thr = -12 - 24*punch, ratioC = 2 + 6*punch, gateT = Decibels::decibelsToGain(get("gate"));
     const float atk = std::exp(-1/(sr*.003f)), rel = std::exp(-1/(sr*.09f));
     const float drive = 1 + 14*grit, out = Decibels::decibelsToGain(get("output"));
-    const float dMix = get("delay"), fb = get("feedback");
-    const int dLen = jlimit(1, (int) echo.size()-1, int(get("time")*.001f*sr));
+    const float dMix = onFx ? get("delay")*amt : 0.f, fb = get("feedback");
+    double bpm = 120;
+    if (auto* ph = getPlayHead()) if (auto pos = ph->getPosition()) if (auto b = pos->getBpm()) bpm = *b;
+    const float beats[] = {0, 1, .75f, .5f, .25f}; const int sync = (int) get("sync");
+    const float secs = sync > 0 ? float(60/bpm)*beats[sync] : get("time")*.001f;
+    const int dLen = jlimit(1, (int) echo.size()-1, int(secs*sr));
+    const bool throwing = get("throw") > .5f;
     const bool autoLv = get("auto") > .5f;
 
     for (int s = 0; s < n; ++s) {
@@ -117,43 +148,42 @@ public:
       gateGain += ((std::abs(.5f*(L[s]+R[s])) > gateT ? 1.f : 0.f) - gateGain) * .002f;
       x *= jmin(1.f, gateGain*3);
 
-      ring[size_t(w)] = x; hist[size_t(h)] = x; h = (h+1) & 2047;
-      if (++count >= 512) { count = 0; float hz = detect(); target = hz > 0 ? std::pow(snap(hz), tune) : 1.f;
-        if (hz > 0) { float P = sr/hz; winT = 2*P*jmax(1, roundToInt(sr*.015f/P)); } }  // window locked to your pitch = less warble
-      win += jlimit(-.02f, .02f, winT - win);
+      ring[size_t(now & 8191)] = x; hist[size_t(h)] = x; h = (h+1) & 2047;
+      if (++count >= 256) { count = 0; float hz = detect();
+        note.store(hz > 0 ? roundToInt(69 + 12*std::log2(snap(hz)*hz/440.f)) : -1);
+        period = hz > 0 ? jmin(sr/hz, (float) maxP) : sr*.005f;
+        target = hz > 0 ? std::pow(snap(hz), tune) : 1.f; if (hz <= 0) ratio = 1; }
       ratio += (target - ratio) * glide;
-      phase += (1 - ratio) / win; phase -= std::floor(phase);
-      float p2 = phase + .5f; p2 -= std::floor(p2);
-      float g = std::sin(MathConstants<float>::pi * phase); g *= g;
-      x = tap(phase*win)*g + tap(p2*win)*(1-g);
-      w = (w+1) & 8191;
-
-      for (int k = 0; k < 3; ++k) x = eq[k].processSample(x);
+      x = shift();
+      for (int k = 0; k < (onTone ? 3 : 1); ++k) x = eq[k].processSample(x);
       float a = std::abs(x); env = a > env ? atk*env + (1-atk)*a : rel*env + (1-rel)*a;
       float over = Decibels::gainToDecibels(env) - thr;
       if (over > 0) x *= Decibels::decibelsToGain(-over*(1 - 1/ratioC));
       x *= Decibels::decibelsToGain(-thr*.4f);
-      x = eq[3].processSample(x);
+      if (onTone) x = eq[3].processSample(x);
       lp += (x - lp) * jmin(1.f, 6.2832f*6000/sr); float hf = x - lp;
       sEnv = jmax(std::abs(hf), sEnv*rel);
       if (sEnv > .1f) x -= hf * dess * (1 - .1f/sEnv);
       if (grit > 0) x += grit * (std::tanh(drive*x)/std::sqrt(drive) - x);
-      x = eq[4].processSample(x);
-      const float crush = get("crush");
+      if (onTone) x = eq[4].processSample(x);
+      const float crush = onChar ? jmin(1.f, get("crush")*amt) : 0.f;
       if (--hold <= 0) { hold = 1 + int(crush*5); float q = std::pow(2.f, 12 - crush*7); held = std::round(x*q)/q; }
       if (crush > 0) x += (held - x) * jmin(1.f, crush*2);
 
       float d = echo[size_t((e - dLen + (int) echo.size()) % (int) echo.size())];
       echo[size_t(e)] = x + d*fb; e = (e+1) % (int) echo.size();
       float wet = d*dMix*(1 - get("duck")*jmin(1.f, env*8));
+      tg += ((throwing ? 1.f : 0.f) - tg) * .003f;
+      const float t = thrown[size_t((te - dLen + (int) thrown.size()) % (int) thrown.size())];
+      thrown[size_t(te)] = x*tg + t*.55f; te = (te+1) % (int) thrown.size(); wet += t*.6f;
       dbuf[size_t(dw)] = x; lfo += 6.2832f*.6f/sr; if (lfo > 6.2832f) lfo -= 6.2832f;
       auto dread = [this](float ms) { float p = dw - ms*.001f*sr; while (p < 0) p += 8192; int i = (int) p; float f = p - i; return dbuf[size_t(i&8191)]*(1-f) + dbuf[size_t((i+1)&8191)]*f; };
-      const float dm = get("dbl")*.6f;
+      const float dm = onFx ? jmin(1.f, get("dbl")*amt)*.6f : 0.f;
       L[s] = x + wet + dm*dread(14 + 3*std::sin(lfo)); R[s] = x + wet + dm*dread(23 + 3*std::cos(lfo));
       dw = (dw+1) & 8191;
     }
     meter.store(buf.getMagnitude(0, n));
-    Reverb::Parameters rp; const float sp = get("space");
+    Reverb::Parameters rp; const float sp = onFx ? jmin(1.f, get("space")*get("amount")) : 0.f;
     rp.roomSize = get("size"); rp.wetLevel = sp*.35f; rp.dryLevel = .5f; rp.width = 1; rp.damping = .5f;
     reverb.setParameters(rp); reverb.processStereo(L, R, n);
     for (int c = 0; c < 2; ++c) { auto* d = buf.getWritePointer(c); for (int s = 0; s < n; ++s) d[s] = std::tanh(d[s]*out); }
@@ -175,37 +205,37 @@ public:
   void getStateInformation(MemoryBlock& m) override { if (auto x = state.copyState().createXml()) copyXmlToBinary(*x, m); }
   void setStateInformation(const void* d, int s) override { if (auto x = getXmlFromBinary(d, s)) state.replaceState(ValueTree::fromXml(*x)); }
 private:
-  std::vector<float> ring, hist, echo, dbuf;
-  float win = 1323, winT = 1323, lfo = 0, held = 0; int hold = 0, dw = 0;
+  std::vector<float> ring, hist, echo, dbuf, ola, thrown;
+  int64 now = 0, mark = 0; double nextSyn = 0; float period = 240, tg = 0; int maxP = 600, lat = 1508, te = 0;
+  float lfo = 0, held = 0; int hold = 0, dw = 0;
   dsp::IIR::Filter<float> eq[5];
   Reverb reverb;
-  float sr = 44100, phase = 0, ratio = 1, target = 1, level = .02f, env = 0, gateGain = 0, sEnv = 0, lp = 0;
-  int w = 0, h = 0, e = 0, count = 0;
+  float sr = 44100, ratio = 1, target = 1, level = .02f, env = 0, gateGain = 0, sEnv = 0, lp = 0;
+  int h = 0, e = 0, count = 0;
 };
 
-static const Colour bg(0xff0c0814), panel(0xff171022), pink(0xffff2bd6), cyan(0xff27f5ff), lime(0xffb6ff3b), violet(0xff9b5cff), txt(0xffd9d2e8);
+static const Colour bg(0xff121214), steel(0xff1d1d21), edge(0xff34343a), bone(0xffe8e3d8), dim(0xff85817a), blood(0xffd7263d);
 struct Look : LookAndFeel_V4 {
   Look() {
-    setColour(Slider::textBoxOutlineColourId, Colours::transparentBlack); setColour(Slider::textBoxTextColourId, txt);
-    setColour(ComboBox::backgroundColourId, panel); setColour(ComboBox::outlineColourId, violet);
-    setColour(PopupMenu::backgroundColourId, panel); setColour(PopupMenu::highlightedBackgroundColourId, violet);
-    setColour(TextButton::buttonColourId, panel); setColour(TextButton::buttonOnColourId, pink);
-    setColour(TextButton::textColourOnId, bg); setColour(TextButton::textColourOffId, txt);
+    setColour(Slider::textBoxOutlineColourId, Colours::transparentBlack); setColour(Slider::textBoxTextColourId, dim);
+    setColour(ComboBox::backgroundColourId, bg); setColour(ComboBox::outlineColourId, edge); setColour(ComboBox::textColourId, bone);
+    setColour(PopupMenu::backgroundColourId, steel); setColour(PopupMenu::highlightedBackgroundColourId, blood);
+    setColour(TextButton::buttonColourId, bg); setColour(TextButton::buttonOnColourId, blood);
+    setColour(TextButton::textColourOnId, bone); setColour(TextButton::textColourOffId, bone);
   }
-  // segmented LED ring that lights up as you turn
-  void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider& s) override {
-    auto r = Rectangle<int>(x,y,w,h).toFloat(); float rad = jmin(r.getWidth(), r.getHeight())*.5f - 3;
-    auto c = r.getCentre(); float a = a0 + pos*(a1-a0); auto col = s.findColour(Slider::rotarySliderFillColourId);
-    const int segs = 21;
-    for (int i = 0; i < segs; ++i) {
-      float t = i/float(segs-1), an = a0 + t*(a1-a0); bool lit = t <= pos && pos > 0;
-      Line<float> l(c.getPointOnCircumference(rad*.76f, an), c.getPointOnCircumference(rad, an));
-      if (lit) { g.setColour(col.withAlpha(.25f)); g.drawLine(l, 6); }
-      g.setColour(lit ? col : Colour(0xff342a44)); g.drawLine(l, 2.5f);
-    }
-    auto cap = Rectangle<float>(rad*1.3f, rad*1.3f).withCentre(c);
-    g.setGradientFill(ColourGradient(Colour(0xff4a4356), cap.getTopLeft(), Colour(0xff0a070f), cap.getBottomRight(), false)); g.fillEllipse(cap);
-    g.setColour(col); g.drawLine({c.getPointOnCircumference(rad*.2f,a), c.getPointOnCircumference(rad*.6f,a)}, 3);
+  // machined black knob: knurled edge, thin red travel arc, bone pointer
+  void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider&) override {
+    auto r = Rectangle<int>(x,y,w,h).toFloat(); float rad = jmin(r.getWidth(), r.getHeight())*.5f - 2;
+    auto c = r.getCentre(); float a = a0 + pos*(a1-a0);
+    Path back, arc; back.addCentredArc(c.x,c.y,rad,rad,0,a0,a1,true); arc.addCentredArc(c.x,c.y,rad,rad,0,a0,a,true);
+    g.setColour(Colour(0xff08080a)); g.strokePath(back, PathStrokeType(3)); g.setColour(blood); g.strokePath(arc, PathStrokeType(3));
+    float k = rad - 6; auto cap = Rectangle<float>(k*2, k*2).withCentre(c);
+    g.setColour(Colours::black.withAlpha(.5f)); g.fillEllipse(cap.translated(0, 4));
+    g.setGradientFill(ColourGradient(Colour(0xff3d3d44), c.x, cap.getY(), Colour(0xff0e0e10), c.x, cap.getBottom(), false)); g.fillEllipse(cap);
+    g.setColour(Colour(0xff55555d));
+    for (int i = 0; i < 36; ++i) { float an = a + i*MathConstants<float>::twoPi/36; g.drawLine({c.getPointOnCircumference(k*.86f,an), c.getPointOnCircumference(k*.97f,an)}, 1); }
+    g.setColour(Colour(0xff1a1a1e)); g.fillEllipse(cap.reduced(k*.22f));
+    g.setColour(bone); g.drawLine({c.getPointOnCircumference(k*.3f,a), c.getPointOnCircumference(k*.74f,a)}, 2.5f);
   }
 };
 
@@ -213,17 +243,14 @@ class Editor : public AudioProcessorEditor, private Timer {
 public:
   Editor(Vox& v) : AudioProcessorEditor(v), vox(v) {
     setLookAndFeel(&look);
-    const Colour cols[] = {cyan, violet, lime, pink};
-    for (int i = 0; i < N; ++i) {
+        for (int i = 0; i < N; ++i) {
       auto& s = knobs[i]; s.setSliderStyle(Slider::RotaryVerticalDrag);
       s.setTextBoxStyle(Slider::TextBoxBelow, false, 64, 14); addAndMakeVisible(s);
       s.setVelocityModeParameters(.5, 1, 0, true, ModifierKeys::shiftModifier);  // hold Shift = fine control
       s.setPopupDisplayEnabled(true, false, this);
       att[i] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment>(vox.state, defs[i].id, s);
       s.setNumDecimalPlacesToDisplay(defs[i].hi <= 1 ? 2 : 0); s.updateText();
-      s.setColour(Slider::rotarySliderFillColourId, i < 5 ? pink : cyan);
     }
-    for (int m = 0; m < 4; ++m) for (int k : groups[m]) if (k >= 0) knobs[k].setColour(Slider::rotarySliderFillColourId, cols[m]);
     preset.addSectionHeading("Artist types");
     for (int i = 0; i < NP; ++i) { if (i == ARTISTS) preset.addSectionHeading("Originals"); preset.addItem(presets[i].name, i+1); }
     preset.setTextWhenNothingSelected("Pick a preset");
@@ -241,6 +268,18 @@ public:
     ab.onClick = [this] { auto now = vox.state.copyState(); vox.state.replaceState(other); other = now; isB = !isB; ab.setButtonText(isB ? "B" : "A"); };
     save.onClick = [this] { choose(true); }; open.onClick = [this] { choose(false); };
     for (Component* c : std::initializer_list<Component*>{&preset,&prev,&next,&key,&scale,&autoBtn,&bypass,&ab,&save,&open}) addAndMakeVisible(c);
+    const char* ids[] = {"onTone","onFx","onTune","onChar"};
+    for (int i = 0; i < 4; ++i) {
+      power[i].setClickingTogglesState(true); addAndMakeVisible(power[i]);
+      pa[i] = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment>(vox.state, ids[i], power[i]);
+    }
+    amount.setSliderStyle(Slider::RotaryVerticalDrag); amount.setTextBoxStyle(Slider::TextBoxBelow, false, 64, 14);
+    addAndMakeVisible(amount); amtA = std::make_unique<AudioProcessorValueTreeState::SliderAttachment>(vox.state, "amount", amount);
+    amount.setDoubleClickReturnValue(true, 1); amount.setNumDecimalPlacesToDisplay(2); amount.updateText();
+    sync.addItemList({"Echo free","1/4","1/8 dotted","1/8","1/16"}, 1); addAndMakeVisible(sync);
+    syncA = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment>(vox.state, "sync", sync);
+    throwBtn.onStateChange = [this] { auto* p = vox.state.getParameter("throw"); float v = throwBtn.isDown() ? 1.f : 0.f; if (p->getValue() != v) p->setValueNotifyingHost(v); };
+    addAndMakeVisible(throwBtn);
     setSize(1000, 640); startTimerHz(30);
   }
   ~Editor() override { setLookAndFeel(nullptr); }
@@ -255,48 +294,62 @@ public:
       else if (auto x = parseXML(f)) vox.state.replaceState(ValueTree::fromXml(*x));
     });
   }
-  void timerCallback() override { shown = jmax(vox.meter.load(), shown*.85f); repaint(20, 60, 960, 130); }
-  void box(Graphics& g, Rectangle<float> r, const String& title, Colour c) {
-    g.setColour(panel.withAlpha(.92f)); g.fillRoundedRectangle(r, 4);
-    g.setColour(c.withAlpha(.2f)); g.drawRoundedRectangle(r, 4, 5);
-    g.setColour(c); g.drawRoundedRectangle(r, 4, 1.2f);
-    g.setFont(FontOptions(14, Font::bold)); g.drawText(title, r.removeFromTop(24).reduced(10, 0), Justification::centredLeft);
+  void timerCallback() override {
+    for (auto& b : power) b.setButtonText(b.getToggleState() ? "On" : "Off");
+    hist[head] = jmin(1.f, vox.meter.load()*1.6f); head = (head+1) % 120;
+    in = jmax(vox.inMeter.load(), in*.85f); shown = jmax(vox.meter.load(), shown*.85f);
+    repaint(20, 64, 960, 164);
+  }
+  void plate(Graphics& g, Rectangle<float> r, const String& title) {
+    g.setGradientFill(ColourGradient(steel.brighter(.06f), 0, r.getY(), steel.darker(.15f), 0, r.getBottom(), false));
+    g.fillRoundedRectangle(r, 6); g.setColour(edge); g.drawRoundedRectangle(r, 6, 1);
+    for (auto p : {r.getBottomLeft().translated(10,-10), r.getBottomRight().translated(-10,-10)}) {
+      g.setColour(Colour(0xff09090a)); g.fillEllipse(p.x-3.5f, p.y-3.5f, 7, 7); g.setColour(edge); g.drawLine(p.x-2.5f, p.y+1.5f, p.x+2.5f, p.y-1.5f, 1);
+    }
+    g.setColour(bone); g.setFont(FontOptions(15, Font::bold)); g.drawText(title, r.removeFromTop(32).reduced(14, 0), Justification::centredLeft);
   }
   void paint(Graphics& g) override {
     g.fillAll(bg);
-    Random rn(7);  // fixed seed: grain and scratches stay put
-    for (int i = 0; i < 2600; ++i) { g.setColour(Colours::white.withAlpha(rn.nextFloat()*.09f)); g.fillRect(rn.nextInt(1000), rn.nextInt(640), 1 + rn.nextInt(2), 1); }
-    g.setFont(FontOptions("Impact", 36, Font::plain));
-    g.setColour(cyan); g.drawText("UG VOX", 18, 10, 160, 40, Justification::left);
-    g.setColour(pink); g.drawText("UG VOX", 22, 12, 160, 40, Justification::left);
-    box(g, {20, 60, 960, 130}, {}, violet);
-    float t = (float) Time::getMillisecondCounterHiRes()*.008f, lv = jmin(1.f, shown*2);
-    Random jit((int) t);
-    for (int x = 180; x < 960; x += 7) {
-      float hgt = 3 + lv*90*std::abs(std::sin(x*.043f + t))*(.4f + .6f*jit.nextFloat());
-      g.setColour(pink.interpolatedWith(cyan, (x-180)/780.f)); g.fillRect((float) x, 125 - hgt*.5f, 4.f, hgt);
+    g.setColour(bone); g.setFont(FontOptions("Arial Black", 24, Font::plain)); g.drawText("UG VOX", 20, 14, 140, 32, Justification::left);
+    g.setColour(blood); g.fillRect(20, 48, 960, 2);
+    // screen: live note, scrolling level history, in and out meters
+    g.setColour(Colour(0xff070708)); g.fillRoundedRectangle(20, 64, 960, 164, 8);
+    static const char* names[] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+    int n = vox.note.load(); bool sing = n >= 0 && shown > .01f;
+    g.setColour(sing ? bone : edge); g.setFont(FontOptions("Arial Black", 76, Font::plain));
+    g.drawText(sing ? String(names[n % 12]) : String("--"), 36, 84, 170, 96, Justification::centred);
+    g.setColour(dim); g.setFont(FontOptions(13)); g.drawText(preset.getSelectedId() > 0 ? preset.getText() : String("No preset"), 36, 190, 170, 20, Justification::centred);
+    for (int i = 0; i < 120; ++i) {
+      float v = hist[(head+i) % 120], h = 2 + v*100;
+      g.setColour(blood.withAlpha(.25f + .75f*i/119.f)); g.fillRect(226 + i*5.6f, 146 - h*.5f, 3.f, h);
     }
-    g.setColour(pink); g.drawRect(52.f, 82.f, 86.f, 86.f, 3.f);
-    g.setColour(cyan); g.fillRect(66.f, 104.f, 20.f, 5.f); g.fillRect(104.f, 104.f, 20.f, 5.f);
-    g.setColour(lime); float mo = 4 + lv*30; g.fillRect(72.f, 140 - mo*.5f, 46.f, mo);
-    box(g, {20, 198, 960, 160}, "Main", pink);
-    const char* titles[] = {"Tone", "Echo and room", "Clean up", "Character"}; const Colour cols[] = {cyan, violet, lime, pink};
-    for (int i = 0; i < 4; ++i) box(g, {20.f + i*242, 366, 234, 260}, titles[i], cols[i]);
-    g.setColour(txt); g.setFont(FontOptions(12, Font::bold));
-    for (int i = 0; i < N; ++i) g.drawText(defs[i].name, knobs[i].getX(), knobs[i].getY()-14, knobs[i].getWidth(), 13, Justification::centred);
+    const float lv[] = {in, shown}; const char* tag[] = {"In", "Out"};
+    for (int m = 0; m < 2; ++m) {
+      float x = 918 + m*28.f, db = jlimit(0.f, 1.f, (Decibels::gainToDecibels(lv[m]) + 48)/48);
+      for (int i = 0; i < 20; ++i) { g.setColour(i < db*20 ? (i > 16 ? blood : bone) : steel); g.fillRect(x, 194 - i*6.f, 16.f, 4.f); }
+      g.setColour(dim); g.drawText(tag[m], (int) x - 6, 204, 28, 16, Justification::centred);
+    }
+    plate(g, {20, 240, 960, 152}, {});
+    const char* titles[] = {"Tone", "Echo and room", "Clean up", "Character"};
+    for (int i = 0; i < 4; ++i) plate(g, {20.f + i*242, 402, 234, 228}, titles[i]);
+    g.setFont(FontOptions(12, Font::bold));
+    g.setColour(bone); g.drawText("Amount", amount.getX(), amount.getY()-15, amount.getWidth(), 14, Justification::centred);
+    for (int i = 0; i < N; ++i) { g.setColour(i < 5 ? bone : dim); g.drawText(defs[i].name, knobs[i].getX(), knobs[i].getY()-15, knobs[i].getWidth(), 14, Justification::centred); }
   }
   void resized() override {
     prev.setBounds(180,16,28,28); preset.setBounds(212,16,210,28); next.setBounds(426,16,28,28);
     key.setBounds(466,16,58,28); scale.setBounds(528,16,100,28); autoBtn.setBounds(636,16,84,28); ab.setBounds(726,16,36,28);
     bypass.setBounds(768,16,70,28); save.setBounds(844,16,64,28); open.setBounds(914,16,66,28);
-    for (int i = 0; i < 5; ++i) knobs[i].setBounds(40 + i*188, 236, 168, 116);
+    for (int i = 0; i < 5; ++i) knobs[i].setBounds(188 + i*158, 264, 150, 118);
+    amount.setBounds(30, 264, 150, 118); sync.setBounds(690,70,110,22); throwBtn.setBounds(806,70,92,22);
+    power[0].setBounds(208,408,40,20); power[1].setBounds(450,408,40,20); power[2].setBounds(298,248,36,18); power[3].setBounds(934,408,40,20);
     for (int m = 0; m < 4; ++m) for (int k = 0; k < 4; ++k) if (groups[m][k] >= 0)
-      knobs[groups[m][k]].setBounds(26 + m*242 + (k%2)*112, 408 + (k/2)*108, 108, 92);
+      knobs[groups[m][k]].setBounds(26 + m*242 + (k%2)*112, 452 + (k/2)*86, 108, 70);
   }
 private:
   static constexpr int NP = (int) std::size(presets);
   const int groups[4][4] = {{6,8,9,7}, {11,12,13,14}, {5,15,10,16}, {17,18,19,-1}};
-  Vox& vox; Look look; Slider knobs[N]; ComboBox preset, key, scale; float shown = 0; bool isB = false; ValueTree other;
+  Vox& vox; Look look; Slider knobs[N]; ComboBox preset, key, scale; Slider amount; ComboBox sync; TextButton throwBtn{"Throw"}; std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> amtA; std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> syncA; float shown = 0, in = 0, hist[120] {}; int head = 0; TextButton power[4]; std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> pa[4]; bool isB = false; ValueTree other;
   TextButton prev{"<"}, next{">"}, autoBtn{"Auto level"}, bypass{"Bypass"}, ab{"A"}, save{"Save"}, open{"Open"};
   std::unique_ptr<FileChooser> chooser;
   std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> att[N];
