@@ -1,0 +1,13 @@
+name: Build VST3
+on: [push, workflow_dispatch]
+jobs:
+  win:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -A x64
+      - run: cmake --build build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UGVox-Windows-VST3
+          path: build/UGVox_artefacts/Release/VST3/
