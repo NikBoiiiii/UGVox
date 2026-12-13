@@ -22,6 +22,7 @@ static const Preset presets[] = {
 class Vox : public AudioProcessor {
 public:
   AudioProcessorValueTreeState state;
+  std::atomic<float> meter {0};
   Vox() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo())),
           state(*this, nullptr, "UGVOX", layout()) { load(0); }
   static AudioProcessorValueTreeState::ParameterLayout layout() {
@@ -126,6 +127,7 @@ public:
       echo[size_t(e)] = x + d*fb; e = (e+1) % (int) echo.size();
       L[s] = R[s] = x + d*dMix;
     }
+    meter.store(buf.getMagnitude(0, n));
     Reverb::Parameters rp; const float sp = get("space");
     rp.roomSize = get("size"); rp.wetLevel = sp*.35f; rp.dryLevel = .5f; rp.width = 1; rp.damping = .5f;
     reverb.setParameters(rp); reverb.processStereo(L, R, n);
@@ -155,44 +157,50 @@ private:
   int w = 0, h = 0, e = 0, count = 0, win = 1323;
 };
 
+static const Colour shell(0xff0e5560), deep(0xff08333b), cream(0xfff2e8cf), orange(0xffff7a1a), ink(0xff10262a);
 struct Look : LookAndFeel_V4 {
   Look() {
     setColour(Slider::textBoxOutlineColourId, Colours::transparentBlack);
-    setColour(Slider::textBoxTextColourId, Colour(0xffefeaff));
-    for (int id : {(int) ComboBox::backgroundColourId, (int) TextButton::buttonColourId}) setColour(id, Colour(0xff3a1d78));
+    setColour(Slider::textBoxTextColourId, ink);
+    setColour(ComboBox::backgroundColourId, deep); setColour(TextButton::buttonColourId, deep);
+    setColour(TextButton::buttonOnColourId, orange); setColour(TextButton::textColourOnId, ink);
+    setColour(TextButton::textColourOffId, cream);
   }
   void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider&) override {
-    auto r = Rectangle<int>(x,y,w,h).toFloat(); float rad = jmin(r.getWidth(), r.getHeight())*.5f - 7;
+    auto r = Rectangle<int>(x,y,w,h).toFloat(); float rad = jmin(r.getWidth(), r.getHeight())*.5f - 5;
     auto c = r.getCentre(); float a = a0 + pos*(a1-a0);
-    Path arc; arc.addCentredArc(c.x, c.y, rad, rad, 0, a0, a, true);
-    g.setColour(Colour(0x40ff4fa3)); g.strokePath(arc, PathStrokeType(11));
-    g.setColour(Colour(0xffff4fa3)); g.strokePath(arc, PathStrokeType(4));
-    g.setColour(Colour(0xffefeaff)); g.fillEllipse(Rectangle<float>(rad*1.5f, rad*1.5f).withCentre(c));
-    g.setColour(Colour(0xff24104f)); g.drawLine({c, c.getPointOnCircumference(rad*.7f, a)}, 4);
+    Path back, arc; back.addCentredArc(c.x,c.y,rad,rad,0,a0,a1,true); arc.addCentredArc(c.x,c.y,rad,rad,0,a0,a,true);
+    g.setColour(ink.withAlpha(.18f)); g.strokePath(back, PathStrokeType(5));
+    g.setColour(orange); g.strokePath(arc, PathStrokeType(5));
+    g.setColour(ink); g.fillEllipse(Rectangle<float>(rad*1.45f, rad*1.45f).withCentre(c));
+    g.setColour(cream); g.drawLine({c.getPointOnCircumference(rad*.25f,a), c.getPointOnCircumference(rad*.65f,a)}, 3);
   }
 };
 
-class Editor : public AudioProcessorEditor {
+class Editor : public AudioProcessorEditor, private Timer {
 public:
   Editor(Vox& v) : AudioProcessorEditor(v), vox(v) {
     setLookAndFeel(&look);
     for (int i = 0; i < N; ++i) {
       auto& s = knobs[i]; s.setSliderStyle(Slider::RotaryHorizontalVerticalDrag);
-      s.setTextBoxStyle(Slider::TextBoxBelow, false, 70, 16); addAndMakeVisible(s);
+      s.setTextBoxStyle(Slider::TextBoxBelow, false, 64, 14); addAndMakeVisible(s);
       att[i] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment>(vox.state, defs[i].id, s);
       s.setNumDecimalPlacesToDisplay(defs[i].hi <= 1 ? 2 : 0); s.updateText();
     }
-    for (int i = 0; i < (int) std::size(presets); ++i) preset.addItem(presets[i].name, i+1);
-    preset.setTextWhenNothingSelected("Pick a preset");
-    preset.onChange = [this] { if (preset.getSelectedId() > 0) vox.load(preset.getSelectedId()-1); };
+    for (int i = 0; i < NP; ++i) {
+      auto& b = pads[i]; b.setButtonText(String(presets[i].name).replace("-type", ""));
+      b.setClickingTogglesState(true); b.setRadioGroupId(1); addAndMakeVisible(b);
+      b.onClick = [this, i] { if (pads[i].getToggleState()) { vox.load(i); current = presets[i].name; repaint(); } };
+    }
     key.addItemList({"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"}, 1);
     scale.addItemList({"Chromatic","Major","Minor"}, 1);
     ka = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment>(vox.state, "key", key);
     sa = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment>(vox.state, "scale", scale);
+    autoBtn.setClickingTogglesState(true);
     aa = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment>(vox.state, "auto", autoBtn);
     save.onClick = [this] { choose(true); }; open.onClick = [this] { choose(false); };
-    for (Component* c : std::initializer_list<Component*>{&preset,&key,&scale,&autoBtn,&save,&open}) addAndMakeVisible(c);
-    setSize(760, 470);
+    for (Component* c : std::initializer_list<Component*>{&key,&scale,&autoBtn,&save,&open}) addAndMakeVisible(c);
+    setSize(900, 620); startTimerHz(30);
   }
   ~Editor() override { setLookAndFeel(nullptr); }
   void choose(bool saving) {
@@ -204,21 +212,47 @@ public:
       else if (auto x = parseXML(f)) vox.state.replaceState(ValueTree::fromXml(*x));
     });
   }
+  void timerCallback() override { shown = jmax(vox.meter.load(), shown*.85f); repaint(20, 58, 860, 120); }
+  void box(Graphics& g, Rectangle<float> r, const String& title) {
+    g.setColour(cream); g.fillRoundedRectangle(r, 10);
+    g.setColour(ink); g.setFont(FontOptions(15, Font::bold));
+    g.drawText(title, r.removeFromTop(26).reduced(12, 0), Justification::centredLeft);
+  }
   void paint(Graphics& g) override {
-    g.fillAll(Colour(0xff24104f)); g.setColour(Colour(0xffefeaff));
-    g.setFont(FontOptions("Arial Black", 34, Font::plain)); g.drawText("UG VOX", 20, 12, 220, 40, Justification::left);
-    g.setFont(FontOptions(13));
-    for (int i = 0; i < N; ++i) g.drawText(defs[i].name, knobs[i].getX(), knobs[i].getY()-16, knobs[i].getWidth(), 16, Justification::centred);
+    g.fillAll(shell);
+    g.setColour(cream); g.setFont(FontOptions("Arial Black", 30, Font::plain)); g.drawText("UG VOX", 20, 10, 200, 40, Justification::left);
+    g.setColour(deep); g.fillRoundedRectangle(20, 58, 860, 120, 14);
+    // live wave, driven by your vocal level
+    Path p; float t = (float) Time::getMillisecondCounterHiRes()*.006f, amp = 4 + jmin(1.f, shown*2)*42;
+    for (int x = 0; x <= 560; x += 4) {
+      float y = 130 + std::sin(x*.05f + t)*std::sin(x*MathConstants<float>::pi/560)*amp;
+      if (x == 0) p.startNewSubPath(160, y); else p.lineTo(160.f + x, y);
+    }
+    g.setColour(orange); g.strokePath(p, PathStrokeType(3));
+    g.setColour(cream); g.setFont(FontOptions(20, Font::bold)); g.drawText(current, 160, 68, 560, 26, Justification::centred);
+    // mascot: a little speaker box whose mouth moves with you
+    g.setColour(orange); g.fillRoundedRectangle(52, 76, 84, 84, 16);
+    g.setColour(ink); g.fillEllipse(68, 92, 14, 18); g.fillEllipse(106, 92, 14, 18);
+    float m = 5 + jmin(1.f, shown*2)*28; g.fillEllipse(94 - 20, 136 - m*.5f, 40, m);
+    const char* titles[] = {"Tone", "Echo and room", "Clean up"};
+    for (int i = 0; i < 3; ++i) box(g, {20.f + i*290, 382, 280, 222}, titles[i]);
+    box(g, {20, 228, 860, 144}, "Main");
+    g.setColour(ink); g.setFont(FontOptions(12, Font::bold));
+    for (int i = 0; i < N; ++i) g.drawText(defs[i].name, knobs[i].getX(), knobs[i].getY()-13, knobs[i].getWidth(), 13, Justification::centred);
   }
   void resized() override {
-    preset.setBounds(250,18,200,28); key.setBounds(460,18,60,28); scale.setBounds(525,18,100,28); autoBtn.setBounds(635,18,110,28);
-    for (int i = 0; i < 5; ++i) knobs[i].setBounds(10+i*148, 76, 148, 150);
-    for (int i = 5; i < N; ++i) knobs[i].setBounds(20+((i-5)%6)*120, 250+((i-5)/6)*108, 120, 90);
-    save.setBounds(520,432,105,26); open.setBounds(635,432,105,26);
+    key.setBounds(430,16,60,28); scale.setBounds(496,16,104,28); autoBtn.setBounds(606,16,90,28);
+    save.setBounds(702,16,86,28); open.setBounds(794,16,86,28);
+    for (int i = 0; i < NP; ++i) pads[i].setBounds(20 + i*123, 188, 118, 30);
+    for (int i = 0; i < 5; ++i) knobs[i].setBounds(30 + i*170, 256, 160, 112);
+    const int groups[3][4] = {{6,8,9,7}, {11,12,13,14}, {5,15,10,16}};
+    for (int m = 0; m < 3; ++m) for (int k = 0; k < 4; ++k)
+      knobs[groups[m][k]].setBounds(30 + m*290 + (k%2)*135, 422 + (k/2)*94, 125, 76);
   }
 private:
-  Vox& vox; Look look; Slider knobs[N]; ComboBox preset, key, scale; ToggleButton autoBtn{"Auto level"};
-  TextButton save{"Save preset"}, open{"Open preset"}; std::unique_ptr<FileChooser> chooser;
+  static constexpr int NP = (int) std::size(presets);
+  Vox& vox; Look look; Slider knobs[N]; TextButton pads[NP]; ComboBox key, scale; String current = "Pick a preset"; float shown = 0;
+  TextButton autoBtn{"Auto level"}, save{"Save"}, open{"Open"}; std::unique_ptr<FileChooser> chooser;
   std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> att[N];
   std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> ka, sa;
   std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> aa;
